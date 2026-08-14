@@ -413,6 +413,23 @@
         setStatus(`Saved ${tab.path}`);
       }
 
+      async function saveAllTabs() {
+        const dirtyTabs = tabs.value.filter((tab) => tab.dirty);
+        if (!dirtyTabs.length) {
+          setStatus("No unsaved files");
+          return;
+        }
+        for (const tab of dirtyTabs) {
+          await api("/api/file", {
+            method: "PUT",
+            body: JSON.stringify({ path: tab.path, content: tab.content }),
+          });
+          tab.dirty = false;
+        }
+        setStatus(`Saved ${dirtyTabs.length} file${dirtyTabs.length === 1 ? "" : "s"}`);
+      }
+
+
       function closeTab(path) {
         const idx = tabs.value.findIndex((item) => item.path === path);
         if (idx === -1) return;
@@ -556,6 +573,7 @@
         renameNode,
         deleteNode,
         saveActiveTab,
+        saveAllTabs,
         closeTab,
         activateTab,
         setActivePane,
@@ -636,8 +654,9 @@
               <button :class="{ active: currentMode === 'preview' }" @click="setActivePane('preview' )">Preview</button>
             </div>
             <button class="primary" @click="saveActiveTab().catch(showError)">Save</button>
+            <button class="ghost" title="Save all edited files" @click="saveAllTabs().catch(showError)">Save All</button>
             <button class="ghost" title="Reset workspace" @click="resetWorkspace().catch(showError)">Reset</button>
-            <button class="ghost" :title="darkMode ? 'Switch to light mode' : 'Switch to dark mode'" @click="toggleTheme">{{ darkMode ? "Light" : "Dark" }}</button>
+            <button class="ghost" :title="darkMode ? 'Switch to light mode' : 'Switch to dark mode'" @click="toggleTheme">{{ darkMode ? "☀" : "☾" }}</button>
           </div>
           <div class="tab-bar">
             <template v-if="tabs.length">
