@@ -32,6 +32,43 @@ class WorkspaceStore:
     def __post_init__(self) -> None:
         self.root = self.root.expanduser().resolve()
         self.root.mkdir(parents=True, exist_ok=True)
+        self.known_roots: set[Path] = {self.root}
+
+    @staticmethod
+    def normalize_root(raw_root: str) -> Path:
+        candidate = Path((raw_root or "").strip()).expanduser()
+        if not candidate.is_absolute():
+            raise ApiError(HTTPStatus.BAD_REQUEST, "workspace path must be absolute")
+        candidate = candidate.resolve(strict=False)
+        if not candidate.exists() or not candidate.is_dir():
+            raise ApiError(HTTPStatus.BAD_REQUEST, "workspace directory does not exist")
+        return candidate
+
+    def workspace_info(self) -> dict[str, str]:
+        return {"path": str(self.root), "name": self.root.name or str(self.root)}
+
+    def workspace_list(self) -> list[dict[str, str]]:
+        return [
+            {"path": str(root), "name": root.name or str(root)}
+            for root in sorted(self.known_roots, key=lambda item: str(item).casefold())
+        ]
+
+    def register_root(self, raw_root: str) -> dict[str, str]:
+        root = self.normalize_root(raw_root)
+        self.known_roots.add(root)
+        return {"path": str(root), "name": root.name or str(root)}
+
+    def switch_root(self, raw_root: str) -> dict[str, str]:
+        root = self.normalize_root(raw_root)
+        self.known_roots.add(root)
+        self.root = root
+        return self.workspace_info()
+
+    def remove_root(self, raw_root: str) -> None:
+        root = self.normalize_root(raw_root)
+        if root == self.root:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "active workspace cannot be removed")
+        self.known_roots.discard(root)
 
     def _normalize_relative(self, raw_path: str | None) -> Path:
         rel = Path((raw_path or "").replace("\\", "/"))
@@ -53,40 +90,59 @@ class WorkspaceStore:
         if parent != self.root and not parent.is_dir():
             raise ApiError(HTTPStatus.BAD_REQUEST, "parent path is not a directory")
 
+    def _is_within_root(self, path: Path) -> bool:
+        try:
+            path.resolve(strict=False).relative_to(self.root)
+            return True
+        except ValueError:
+            return False
+
     def _relative_string(self, path: Path) -> str:
         if path == self.root:
             return ""
-        return path.relative_to(self.root).as_posix()
+        try:
+            return path.relative_to(self.root).as_posix()
+        except ValueError as exc:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "path escapes workspace root") from exc
 
-    def build_tree(self) -> dict[str, Any]:
-        return self._build_node(self.root)
+    def build_tree(self, raw_path: str | None = None) -> dict[str, Any]:
+        path = self._normalize_relative(raw_path)
+        if not path.exists() or not path.is_dir():
+            raise ApiError(HTTPStatus.NOT_FOUND, "directory not found")
+        return self._build_node(path)
 
     def _build_node(self, path: Path) -> dict[str, Any]:
-        if path.is_dir():
-            children = []
-            for child in sorted(path.iterdir(), key=lambda item: (not item.is_dir(), item.name.lower())):
-                if child.is_dir():
-                    children.append(self._build_node(child))
-                elif child.suffix.lower() == ".md":
-                    children.append(
-                        {
-                            "type": "file",
-                            "name": child.name,
-                            "path": self._relative_string(child),
-                        }
-                    )
-            return {
-                "type": "folder",
-                "name": path.name if path != self.root else self.root.name,
-                "path": self._relative_string(path),
-                "children": children,
-            }
-        if path.suffix.lower() != ".md":
-            raise ApiError(HTTPStatus.BAD_REQUEST, "only .md files are allowed")
+        if not path.is_dir():
+            raise ApiError(HTTPStatus.BAD_REQUEST, "tree path must be a directory")
+
+        children = []
+        for child in sorted(path.iterdir(), key=lambda item: (not item.is_dir(), item.name.lower())):
+            if child.name.startswith(".") or child.is_symlink() or not self._is_within_root(child):
+                continue
+            if child.is_dir():
+                children.append(
+                    {
+                        "type": "folder",
+                        "name": child.name,
+                        "path": self._relative_string(child),
+                        "children": [],
+                        "loaded": False,
+                    }
+                )
+            elif child.is_file() and child.suffix.lower() == ".md":
+                children.append(
+                    {
+                        "type": "file",
+                        "name": child.name,
+                        "path": self._relative_string(child),
+                    }
+                )
         return {
-            "type": "file",
-            "name": path.name,
+            "type": "folder",
+            "name": path.name if path != self.root else self.root.name,
             "path": self._relative_string(path),
+            "children": children,
+            "loaded": True,
         }
 
     def search(self, raw_query: str) -> list[dict[str, Any]]:
@@ -96,25 +152,41 @@ class WorkspaceStore:
 
         folded_query = query.casefold()
         results: list[dict[str, Any]] = []
-        for path in sorted(self.root.rglob("*"), key=lambda item: item.as_posix().lower()):
-            if not path.is_file() or path.suffix.lower() != ".md":
-                continue
-            try:
-                lines = path.read_text(encoding="utf-8").splitlines()
-            except (OSError, UnicodeDecodeError):
-                continue
-            for line_number, line in enumerate(lines, start=1):
-                if folded_query not in line.casefold():
+        for directory, dirnames, filenames in os.walk(self.root, topdown=True, followlinks=False):
+            dirnames[:] = [
+                name
+                for name in dirnames
+                if not name.startswith(".") and not (Path(directory) / name).is_symlink()
+            ]
+            for filename in filenames:
+                if filename.startswith(".") or not filename.lower().endswith(".md"):
                     continue
-                results.append(
-                    {
-                        "path": self._relative_string(path),
-                        "line": line_number,
-                        "text": line.strip()[:240],
-                    }
-                )
-                if len(results) >= 500:
-                    return results
+                path = Path(directory) / filename
+                if path.is_symlink() or not path.is_file():
+                    continue
+                try:
+                    relative_path = path.resolve(strict=False).relative_to(self.root)
+                except (OSError, ValueError):
+                    continue
+                try:
+                    lines = path.read_text(encoding="utf-8").splitlines()
+                except (OSError, UnicodeDecodeError):
+                    continue
+                for line_number, line in enumerate(lines, start=1):
+                    if folded_query not in line.casefold():
+                        continue
+                    results.append(
+                        {
+                            "path": relative_path.as_posix(),
+                            "line": line_number,
+                            "text": line.strip()[:240],
+                        }
+                    )
+                    if len(results) >= 500:
+                        results.sort(key=lambda item: (item["path"].casefold(), item["line"]))
+                        return results
+        results.sort(key=lambda item: (item["path"].casefold(), item["line"]))
+        return results
         return results
 
     def read_file(self, raw_path: str) -> dict[str, Any]:
@@ -261,7 +333,19 @@ class MarkdownEditorHandler(BaseHTTPRequestHandler):
         route = parsed.path
 
         if route == "/api/tree" and self.command == "GET":
-            self._send_json(HTTPStatus.OK, {"root": self.store.build_tree()})
+            try:
+                query_path = parse_qs(parsed.query).get("path", [""])[0]
+                self._send_json(HTTPStatus.OK, {"root": self.store.build_tree(query_path)})
+            except ApiError as exc:
+                self._handle_api_error(exc)
+            return
+
+        if route == "/api/workspace":
+            self._handle_workspace_api()
+            return
+
+        if route == "/api/workspaces":
+            self._handle_workspace_validation_api()
             return
 
         if route == "/api/search" and self.command == "GET":
@@ -346,6 +430,38 @@ class MarkdownEditorHandler(BaseHTTPRequestHandler):
                 return
             if self.command == "DELETE":
                 self.store.delete_folder(self._query_path())
+                self._send_json(HTTPStatus.NO_CONTENT, {})
+                return
+        except ApiError as exc:
+            self._handle_api_error(exc)
+            return
+        self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "method not allowed"})
+
+    def _handle_workspace_api(self) -> None:
+        try:
+            if self.command == "GET":
+                self._send_json(HTTPStatus.OK, self.store.workspace_info())
+                return
+            if self.command == "PUT":
+                body = self._read_json()
+                self._send_json(HTTPStatus.OK, self.store.switch_root(body.get("path", "")))
+                return
+        except ApiError as exc:
+            self._handle_api_error(exc)
+            return
+        self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "method not allowed"})
+
+    def _handle_workspace_validation_api(self) -> None:
+        try:
+            if self.command == "GET":
+                self._send_json(HTTPStatus.OK, {"workspaces": self.store.workspace_list()})
+                return
+            if self.command == "POST":
+                body = self._read_json()
+                self._send_json(HTTPStatus.OK, self.store.register_root(body.get("path", "")))
+                return
+            if self.command == "DELETE":
+                self.store.remove_root(self._query_path())
                 self._send_json(HTTPStatus.NO_CONTENT, {})
                 return
         except ApiError as exc:

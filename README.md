@@ -19,6 +19,7 @@ A compact, browser-based Markdown editor for working directly in any local direc
 - Light and dark themes.
 - Browser state restoration using `localStorage`.
 - Reset workspace action to close tabs and return to the root workspace.
+- UI workspace switcher for multiple absolute root directories.
 - Compact developer-friendly layout.
 
 ## Requirements
@@ -70,6 +71,10 @@ mdeditor
 ```
 
 The workspace root is always the directory where `mdeditor` is started.
+
+The workspace switcher in the sidebar lets you add an existing absolute directory path, switch between added roots, and remove inactive roots from the browser list. Each workspace keeps its own open tabs, active file, Edit/Preview mode, zoom, and theme in browser `localStorage`. Switching prompts before closing unsaved files.
+
+The server is single-user: switching the workspace changes the active root for the running editor process.
 
 ## Markdown Extensions
 

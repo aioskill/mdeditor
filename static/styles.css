@@ -107,6 +107,20 @@ button.ghost {
   border-color: #7db3ff;
   background: #334a68;
 }
+
+.shell.dark .tree-toggle,
+.shell.dark .tree-action {
+  border-color: #526174;
+  background: #273449;
+  color: #dbeafe;
+}
+
+.shell.dark .tree-toggle:hover,
+.shell.dark .tree-action:hover {
+  border-color: #7db3ff;
+  background: #334a68;
+  color: #ffffff;
+}
 .shell.dark .tab-bar {
   background: rgba(17, 24, 39, 0.85);
 }
@@ -272,6 +286,45 @@ button.ghost {
 .editor-header .spacer,
 .pane-toolbar .spacer {
   flex: 1;
+}
+
+.workspace-panel {
+  padding: 6px 4px 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.workspace-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 2px 5px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+}
+
+.workspace-dropdown {
+  width: 100%;
+  min-width: 0;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.workspace-dropdown:focus {
+  outline: 1px solid var(--accent);
+  border-color: var(--accent);
+}
+
+.workspace-add {
+  display: flex;
+  gap: 4px;
+  margin-top: 6px;
 }
 
 .search-panel {  padding: 6px 4px 8px;  border-bottom: 1px solid var(--border);}.search-row {  display: flex;  gap: 4px;}.search-input {  min-width: 0;  flex: 1;  border: 1px solid var(--border);  border-radius: 6px;  padding: 4px 6px;  color: var(--text);  background: #fff;  font-size: 12px;}.search-button {  flex: 0 0 auto;}.search-summary,.search-empty {  padding: 5px 2px 3px;  color: var(--muted);  font-size: 11px;}.search-result {  display: flex;  flex-direction: column;  align-items: stretch;  width: 100%;  margin-top: 3px;  padding: 4px 5px;  border: 0;  border-radius: 5px;  background: transparent;  text-align: left;}.search-result:hover {  background: var(--accent-soft);}.search-result-path {  overflow: hidden;  color: var(--accent);  font-family: var(--mono);  font-size: 11px;  text-overflow: ellipsis;  white-space: nowrap;}.search-result-text {  overflow: hidden;  color: var(--muted);  font-size: 11px;  text-overflow: ellipsis;  white-space: nowrap;}

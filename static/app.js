@@ -173,6 +173,10 @@
       const currentMode = ref('edit');
       const currentZoom = ref(1);
       const darkMode = ref(false);
+      const currentWorkspacePath = ref('');
+      const workspaceInput = ref('');
+      const workspaces = ref([]);
+      const workspaceBusy = ref(false);
       const previewKey = ref(0);
       let restoringState = true;
 
@@ -207,23 +211,102 @@
         return expanded.has(path);
       }
 
-      function toggleFolder(path) {
-        if (expanded.has(path)) {
-          expanded.delete(path);
-        } else {
-          expanded.add(path);
+      function findNode(node, targetPath) {
+        if (!node) return null;
+        if (node.path === targetPath) return node;
+        for (const child of node.children || []) {
+          const match = findNode(child, targetPath);
+          if (match) return match;
+        }
+        return null;
+      }
+
+      async function loadDirectory(path) {
+        const suffix = path ? `?path=${encodeURIComponent(path)}` : "";
+        const data = await api(`/api/tree${suffix}`);
+        if (!path) {
+          tree.value = { root: data.root };
+          return data.root;
+        }
+        const node = findNode(tree.value?.root, path);
+        if (!node || node.type !== "folder") return null;
+        node.children = data.root.children || [];
+        node.loaded = true;
+        return node;
+      }
+
+      async function ensurePathLoaded(targetPath) {
+        if (!tree.value || !targetPath) return;
+        const parts = targetPath.split("/").filter(Boolean);
+        let current = "";
+        for (const part of parts) {
+          const next = joinPath(current, part);
+          const node = findNode(tree.value.root, next);
+          if (!node) return;
+          if (node.type !== "folder") return;
+          if (!node.loaded) await loadDirectory(next);
+          current = next;
         }
       }
 
-      function nodeExists(node, targetPath) {
-        if (!node) return false;
+      async function toggleFolder(path) {
+        if (expanded.has(path)) {
+          expanded.delete(path);
+          return;
+        }
+        const node = findNode(tree.value?.root, path);
+        if (!node || node.type !== "folder") return;
+        if (!node.loaded) {
+          node.loading = true;
+          try {
+            await loadDirectory(path);
+          } catch (error) {
+            showError(error);
+            return;
+          } finally {
+            node.loading = false;
+          }
+        }
+        expanded.add(path);
+      }
 
-        if (node.path === targetPath) return true;
-        return ((node && node.children) || []).some((child) => nodeExists(child, targetPath));
+      function nodeExists(node, targetPath) {
+        return Boolean(findNode(node, targetPath));
       }
 
       function stateStorageKey() {
-        return `mdeditor-state:${window.location.origin}:${workspaceName.value}`;
+        return `mdeditor-state:${window.location.origin}:${currentWorkspacePath.value || workspaceName.value}`;
+      }
+
+      function workspaceListKey() {
+        return `mdeditor-workspaces:${window.location.origin}`;
+      }
+
+      function persistWorkspaceList() {
+        try {
+          window.localStorage.setItem(workspaceListKey(), JSON.stringify(workspaces.value));
+        } catch (error) {
+          console.warn("Unable to save workspace list", error);
+        }
+      }
+
+      function loadWorkspaceList() {
+        try {
+          const saved = JSON.parse(window.localStorage.getItem(workspaceListKey()) || "[]");
+          workspaces.value = Array.isArray(saved) ? saved.filter((item) => typeof item === "string") : [];
+        } catch (error) {
+          console.warn("Unable to read workspace list", error);
+          workspaces.value = [];
+        }
+        if (currentWorkspacePath.value && !workspaces.value.includes(currentWorkspacePath.value)) {
+          workspaces.value = [currentWorkspacePath.value, ...workspaces.value];
+          persistWorkspaceList();
+        }
+      }
+
+      async function loadWorkspaceInfo() {
+        const info = await api('/api/workspace');
+        currentWorkspacePath.value = info.path;
       }
 
       function persistState() {
@@ -257,8 +340,10 @@
           : (saved.mode === "edit" ? "edit" : (saved.tabs.find((tab) => tab.mode === "preview") ? "preview" : "edit"));
 
         for (const savedTab of saved.tabs) {
-          if (!savedTab || typeof savedTab.path !== "string" || !nodeExists(tree.value.root, savedTab.path)) continue;
+          if (!savedTab || typeof savedTab.path !== "string") continue;
           try {
+            await ensurePathLoaded(savedTab.path);
+            if (!nodeExists(tree.value.root, savedTab.path)) continue;
             await openFile(savedTab.path);
             const tab = tabs.value.find((item) => item.path === savedTab.path);
             if (tab) {
@@ -275,6 +360,71 @@
         }
       }
 
+
+      async function switchWorkspace(path) {
+        if (!path || path === currentWorkspacePath.value || workspaceBusy.value) return;
+        if (tabs.value.some((tab) => tab.dirty) && !confirm("Switch workspace and close unsaved files?")) return;
+        persistState();
+        workspaceBusy.value = true;
+        restoringState = true;
+        try {
+          const info = await api('/api/workspace', {
+            method: 'PUT',
+            body: JSON.stringify({ path }),
+          });
+          currentWorkspacePath.value = info.path;
+          if (!workspaces.value.includes(info.path)) {
+            workspaces.value = [info.path, ...workspaces.value];
+            persistWorkspaceList();
+          }
+          tabs.value = [];
+          activeTabPath.value = null;
+          currentMode.value = "edit";
+          currentZoom.value = 1;
+          searchQuery.value = "";
+          searchResults.value = [];
+          searchSubmitted.value = false;
+          expanded.clear();
+          expanded.add("");
+          tree.value = null;
+          await refreshTree(null);
+          await restoreState();
+          workspaceInput.value = "";
+          setStatus(`Switched to ${info.name}`);
+        } finally {
+          restoringState = false;
+          workspaceBusy.value = false;
+          persistState();
+        }
+      }
+
+      async function addWorkspace() {
+        const path = workspaceInput.value.trim();
+        if (!path || workspaceBusy.value) return;
+        workspaceBusy.value = true;
+        let info;
+        try {
+          info = await api("/api/workspaces", {
+            method: "POST",
+            body: JSON.stringify({ path }),
+          });
+          if (!workspaces.value.includes(info.path)) {
+            workspaces.value = [...workspaces.value, info.path];
+            persistWorkspaceList();
+          }
+          workspaceInput.value = info.path;
+        } finally {
+          workspaceBusy.value = false;
+        }
+        await switchWorkspace(info.path);
+      }
+
+      async function removeWorkspace(path) {
+        if (path === currentWorkspacePath.value || workspaceBusy.value) return;
+        await api('/api/workspaces?path=' + encodeURIComponent(path), { method: 'DELETE' });
+        workspaces.value = workspaces.value.filter((item) => item !== path);
+        persistWorkspaceList();
+      }
 
       async function searchWorkspace() {
         const query = searchQuery.value.trim();
@@ -298,8 +448,9 @@
       }
 
       async function refreshTree(selectPath = activeTabPath.value) {
-        tree.value = await api('/api/tree');
-        expanded.add('');
+        await loadDirectory("");
+        expanded.add("");
+        if (selectPath) await ensurePathLoaded(selectPath);
         if (selectPath && !nodeExists(tree.value.root, selectPath) && activeTabPath.value === selectPath) {
           activeTabPath.value = tabs.value[0]?.path || null;
         }
@@ -535,6 +686,8 @@
       });
 
       onMounted(async () => {
+        await loadWorkspaceInfo();
+        loadWorkspaceList();
         await refreshTree();
         await restoreState();
         restoringState = false;
@@ -555,6 +708,10 @@
         searchBusy,
         currentMode,
         darkMode,
+        currentWorkspacePath,
+        workspaceInput,
+        workspaces,
+        workspaceBusy,
         currentTab,
         workspaceName,
         zoomLabel,
@@ -565,6 +722,9 @@
         toggleFolder,
         refreshTree,
         resetWorkspace,
+        switchWorkspace,
+        addWorkspace,
+        removeWorkspace,
         searchWorkspace,
         openSearchResult,
         openFile,
@@ -598,6 +758,33 @@
             </div>
           </div>
           <div class="sidebar-body">
+            <div class="workspace-panel">
+              <div class="workspace-panel-header">
+                <span>Workspaces</span>
+                <span v-if="workspaceBusy" class="status">...</span>
+              </div>
+              <select
+                class="workspace-dropdown"
+                :value="currentWorkspacePath"
+                :disabled="workspaceBusy"
+                title="Switch workspace"
+                aria-label="Switch workspace"
+                @change="switchWorkspace($event.target.value).catch(showError)"
+              >
+                <option v-for="workspace in workspaces" :key="workspace" :value="workspace">{{ workspace }}</option>
+              </select>
+              <div class="workspace-add">
+                <input
+                  v-model="workspaceInput"
+                  class="search-input"
+                  type="text"
+                  placeholder="/absolute/workspace/path"
+                  aria-label="Add workspace directory"
+                  @keydown.enter="addWorkspace().catch(showError)"
+                />
+                <button class="ghost search-button" title="Add workspace" @click="addWorkspace().catch(showError)">+</button>
+              </div>
+            </div>
             <div class="search-panel">
               <div class="search-row">
                 <input

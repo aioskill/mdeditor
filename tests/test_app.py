@@ -98,6 +98,22 @@ class EditorApiTest(unittest.TestCase):
         nested.mkdir()
         (nested / "guide.md").write_text("A WORKSPACE guide\nOther line", encoding="utf-8")
         (nested / "ignored.txt").write_text("workspace", encoding="utf-8")
+        (self.root / ".hidden.md").write_text("workspace", encoding="utf-8")
+        hidden_dir = self.root / ".hidden"
+        hidden_dir.mkdir()
+        (hidden_dir / "nested.md").write_text("workspace", encoding="utf-8")
+
+        status, tree = self.call("GET", "/api/tree")
+        self.assertEqual(status, 200)
+        visible_names = [item["name"] for item in tree["root"]["children"]]
+        self.assertNotIn(".hidden.md", visible_names)
+        self.assertNotIn(".hidden", visible_names)
+        docs_node = next(item for item in tree["root"]["children"] if item["path"] == "docs")
+        self.assertFalse(docs_node["loaded"])
+        status, docs_tree = self.call("GET", "/api/tree?path=docs")
+        self.assertEqual(status, 200)
+        self.assertTrue(docs_tree["root"]["loaded"])
+        self.assertEqual([item["path"] for item in docs_tree["root"]["children"]], ["docs/guide.md"])
 
         status, body = self.call("GET", "/api/search?q=" + parse.quote("workspace"))
         self.assertEqual(status, 200)
@@ -108,6 +124,48 @@ class EditorApiTest(unittest.TestCase):
         status, body = self.call("GET", "/api/search?q=")
         self.assertEqual(status, 400)
         self.assertIn("cannot be empty", body["error"])
+
+    def test_workspace_switching_and_validation(self) -> None:
+        other = tempfile.TemporaryDirectory()
+        try:
+            other_root = Path(other.name)
+            (self.root / "current.md").write_text("current", encoding="utf-8")
+            (other_root / "other.md").write_text("other", encoding="utf-8")
+
+            status, body = self.call("GET", "/api/workspace")
+            self.assertEqual(status, 200)
+            self.assertEqual(Path(body["path"]), self.root.resolve())
+
+            status, body = self.call("POST", "/api/workspaces", {"path": str(other_root)})
+            self.assertEqual(status, 200)
+            self.assertEqual(Path(body["path"]), other_root.resolve())
+
+            status, body = self.call("GET", "/api/workspaces")
+            self.assertEqual(status, 200)
+            self.assertIn(str(other_root.resolve()), [item["path"] for item in body["workspaces"]])
+
+            status, body = self.call("PUT", "/api/workspace", {"path": str(other_root)})
+            self.assertEqual(status, 200)
+            self.assertEqual(Path(body["path"]), other_root.resolve())
+
+            status, body = self.call("GET", "/api/tree")
+            self.assertEqual(status, 200)
+            self.assertEqual(body["root"]["children"][0]["name"], "other.md")
+
+            status, body = self.call("PUT", "/api/workspace", {"path": "relative/path"})
+            self.assertEqual(status, 400)
+            self.assertIn("absolute", body["error"])
+
+            status, body = self.call("DELETE", "/api/workspaces?path=" + parse.quote(str(other_root)))
+            self.assertEqual(status, 400)
+            self.assertIn("active workspace", body["error"])
+
+            status, body = self.call("PUT", "/api/workspace", {"path": str(self.root)})
+            self.assertEqual(status, 200)
+            status, body = self.call("DELETE", "/api/workspaces?path=" + parse.quote(str(other_root)))
+            self.assertEqual(status, 204)
+        finally:
+            other.cleanup()
 
     def test_recursive_folder_delete(self) -> None:
         self.call("POST", "/api/folder", {"path": "docs"})
